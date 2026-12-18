@@ -271,6 +271,10 @@ Route::middleware('auth:sanctum')->prefix('vendor-other-payments')->group(functi
     Route::post('/staff/payments', [VendorOtherPaymentController::class, 'storeStaffPayerPayment']);
     Route::put('/staff/payments/{payment}', [VendorOtherPaymentController::class, 'updatePayerPayment']);
     Route::delete('/staff/payments/{payment}', [VendorOtherPaymentController::class, 'destroyPayerPayment']);
+    Route::put('/staff/vendor-payments/{payment}', [VendorOtherPaymentController::class, 'updateAnnualPayment']);
+    Route::delete('/staff/vendor-payments/{payment}', [VendorOtherPaymentController::class, 'destroyAnnualPayment']);
+    Route::put('/staff/vendor-payments/vendors/{vendorId}/{year}', [VendorOtherPaymentController::class, 'updateAnnualVendorPayments']);
+    Route::delete('/staff/vendor-payments/vendors/{vendorId}/{year}', [VendorOtherPaymentController::class, 'destroyAnnualVendorPayments']);
     Route::get('/eligibility', [VendorOtherPaymentController::class, 'eligibility']);
     Route::post('/', [VendorOtherPaymentController::class, 'store']);
 });

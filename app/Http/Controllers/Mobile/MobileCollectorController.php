@@ -369,11 +369,12 @@ class MobileCollectorController extends Controller
     {
         abort_unless($collection->collector_id === $request->user()->id, 404);
         $validated = $request->validate([
-            'or_number' => ['required', 'string', 'regex:/^\d{7}$/'],
+            'or_number' => ['sometimes', 'nullable', 'string', 'regex:/^\d{7}$/'],
             'cash_received' => ['sometimes', 'numeric', 'min:0', 'max:9999999999.99'],
         ]);
+        $orNumber = $validated['or_number'] ?? null;
 
-        $result = DB::transaction(function () use ($request, $collection, $validated) {
+        $result = DB::transaction(function () use ($request, $collection, $validated, $orNumber) {
             $session = CollectionSession::query()
                 ->lockForUpdate()
                 ->findOrFail($collection->collection_session_id);
@@ -390,11 +391,13 @@ class MobileCollectorController extends Controller
 
             if ($rows->every(fn ($row) => $row->is_collected)) {
                 $rows->load(['vendor', 'stall.section', 'payment']);
-                abort_unless(
-                    $rows->every(fn (Collection $row) => (string) ($row->payment?->or_number ?? '') === $validated['or_number']),
-                    409,
-                    'This collection has already been recorded with a different OR number.'
-                );
+                if (array_key_exists('or_number', $validated)) {
+                    abort_unless(
+                        $rows->every(fn (Collection $row) => (string) ($row->payment?->or_number ?? '') === (string) ($validated['or_number'] ?? '')),
+                        409,
+                        'This collection has already been recorded with a different OR number.'
+                    );
+                }
                 if (array_key_exists('cash_received', $validated)) {
                     $storedCashReceived = $rows
                         ->first(fn (Collection $row) => $row->cash_received !== null)
@@ -436,14 +439,14 @@ class MobileCollectorController extends Controller
                 $this->assertRentalSnapshotMatches($rental, $row->rental_snapshot);
                 $quote = $this->paymentQuote($rental, (float) $row->amount_to_pay);
                 $processed = $rental->stall?->is_monthly && in_array($quote['payment_type'], ['partial', 'advance'], true)
-                    ? $this->processMobileMonthlyPayment($rental, (float) $row->amount_to_pay, $quote, now(), $validated['or_number'])
+                    ? $this->processMobileMonthlyPayment($rental, (float) $row->amount_to_pay, $quote, now(), $orNumber)
                     : $this->payments->processMobilePaymentForRental(
                         $rental,
                         (float) $row->amount_to_pay,
                         $quote['payment_type'],
                         now(),
                         $quote['advance_days'] ?: null,
-                        $validated['or_number']
+                        $orNumber
                     );
                 abort_unless($processed['success'] ?? false, 422, $processed['message'] ?? 'Payment could not be processed.');
 
@@ -1026,7 +1029,7 @@ class MobileCollectorController extends Controller
         float $amount,
         array $quote,
         $paymentDate,
-        string $orNumber
+        ?string $orNumber
     ): array {
         $monthlyRent = (float) ($rental->monthly_rent ?? 0);
         if ($monthlyRent <= 0) {

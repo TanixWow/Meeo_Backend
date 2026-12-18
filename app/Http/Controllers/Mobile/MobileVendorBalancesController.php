@@ -94,6 +94,7 @@ class MobileVendorBalancesController extends Controller
         $monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
         $sections = [];
         $paymentDaysByMonth = array_fill(0, 12, []);
+        $dailyDueByMonth = array_fill(0, 12, []);
 
         foreach ($vendor->rented as $rental) {
             $stall = $rental->stall;
@@ -167,7 +168,11 @@ class MobileVendorBalancesController extends Controller
                         if ($date->lessThan($rentalStart) || ($rentalEnd && $date->greaterThan($rentalEnd))) {
                             continue;
                         }
-                        $monthlyRate += $this->rateHistoryService->getDailyRentForRentalDate($rental, $date);
+                        $dailyRent = $this->rateHistoryService->getDailyRentForRentalDate($rental, $date);
+                        $monthlyRate += $dailyRent;
+                        $dateKey = $date->toDateString();
+                        $dailyDueByMonth[$monthIndex][$dateKey] =
+                            ($dailyDueByMonth[$monthIndex][$dateKey] ?? 0) + $dailyRent;
                     }
                 }
 
@@ -232,7 +237,46 @@ class MobileVendorBalancesController extends Controller
             );
         }
         unset($monthBalance);
+        $today = Carbon::today();
         foreach ($vendorMonthlyBalances as $monthIndex => &$monthBalance) {
+            $monthStart = Carbon::create($year, $monthIndex + 1, 1)->startOfDay();
+            $monthEnd = $monthStart->copy()->endOfMonth()->startOfDay();
+            $unpaidThrough = $monthEnd->lessThan($today) ? $monthEnd : $today;
+            $unpaidDays = [];
+            $paidDays = [];
+
+            if ($dailyDueByMonth[$monthIndex] !== []) {
+                ksort($dailyDueByMonth[$monthIndex]);
+                $remainingPaymentCents = (int) round($monthBalance['payment'] * 100);
+                $cumulativeDue = 0.0;
+                $previousDueCents = 0;
+
+                foreach ($dailyDueByMonth[$monthIndex] as $date => $dailyDue) {
+                    $cumulativeDue += $dailyDue;
+                    $cumulativeDueCents = (int) round($cumulativeDue * 100);
+                    $dailyDueCents = $cumulativeDueCents - $previousDueCents;
+                    $previousDueCents = $cumulativeDueCents;
+                    $paidCents = min($remainingPaymentCents, $dailyDueCents);
+                    $remainingPaymentCents -= $paidCents;
+                    $unpaidCents = $dailyDueCents - $paidCents;
+
+                    if ($dailyDueCents > 0 && $paidCents === $dailyDueCents) {
+                        $paidDays[] = [
+                            'date' => $date,
+                            'amount' => round($paidCents / 100, 2),
+                        ];
+                    }
+                    if ($unpaidCents > 0 && Carbon::parse($date)->lessThanOrEqualTo($unpaidThrough)) {
+                        $unpaidDays[] = [
+                            'date' => $date,
+                            'amount' => round($unpaidCents / 100, 2),
+                        ];
+                    }
+                }
+            }
+
+            $monthBalance['unpaid_days'] = $unpaidDays;
+            $monthBalance['paid_days'] = $paidDays;
             ksort($paymentDaysByMonth[$monthIndex]);
             $monthBalance['payment_days'] = array_values(array_map(
                 fn ($paymentDay) => [

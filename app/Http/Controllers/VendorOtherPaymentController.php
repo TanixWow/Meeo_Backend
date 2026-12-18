@@ -234,6 +234,194 @@ class VendorOtherPaymentController extends Controller
         ]);
     }
 
+    public function updateAnnualPayment(Request $request, VendorOtherPayment $payment)
+    {
+        $this->ensureStaffAccess($request);
+        abort_unless($this->isAnnualVendorPayment($payment), 404);
+
+        $validated = $request->validate([
+            'or_number' => ['required', 'string', 'max:100'],
+            'amount' => ['required', 'numeric', 'min:0.01', 'max:9999999999.99'],
+            'payment_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+        ]);
+
+        $paymentYear = Carbon::parse($validated['payment_date'])->year;
+        if ($payment->payment_date->year !== $paymentYear) {
+            $duplicateExists = VendorOtherPayment::query()
+                ->paid()
+                ->where('vendor_id', $payment->vendor_id)
+                ->where('payment_type', $payment->payment_type)
+                ->whereYear('payment_date', $paymentYear)
+                ->where('id', '!=', $payment->id)
+                ->exists();
+            if ($duplicateExists) {
+                throw ValidationException::withMessages([
+                    'payment_date' => 'This vendor already has this fee recorded for the selected year.',
+                ]);
+            }
+        }
+
+        $payment->update($validated);
+
+        return response()->json([
+            'message' => 'Payment updated successfully.',
+            'payment' => [
+                'id' => $payment->id,
+                'or_number' => $payment->or_number,
+                'amount' => $payment->amount,
+                'payment_date' => $payment->payment_date->toDateString(),
+            ],
+        ]);
+    }
+
+    public function destroyAnnualPayment(Request $request, VendorOtherPayment $payment)
+    {
+        $this->ensureStaffAccess($request);
+        abort_unless($this->isAnnualVendorPayment($payment), 404);
+
+        $payment->delete();
+
+        return response()->json([
+            'message' => 'Payment deleted successfully.',
+        ]);
+    }
+
+    public function updateAnnualVendorPayments(Request $request, int $vendorId, int $year)
+    {
+        $this->ensureStaffAccess($request);
+        $request->merge([
+            'vendor_id' => $vendorId,
+            'year' => $year,
+        ]);
+        $validated = $request->validate([
+            'vendor_id' => ['required', 'integer', 'min:1'],
+            'year' => ['required', 'integer', 'min:1900', 'max:'.now()->year],
+            'payments' => ['required', 'array', 'min:1', 'max:4'],
+            'payments.*.id' => ['required', 'integer', 'distinct'],
+            'payments.*.or_number' => ['required', 'string', 'max:100'],
+            'payments.*.amount' => ['required', 'numeric', 'min:0.01', 'max:9999999999.99'],
+            'payments.*.payment_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+        ]);
+
+        $paymentIds = collect($validated['payments'])->pluck('id')->map(fn ($id) => (int) $id);
+        $updatedPayments = DB::transaction(function () use ($validated, $paymentIds) {
+            $vendorPayments = VendorOtherPayment::query()
+                ->paid()
+                ->where('vendor_id', $validated['vendor_id'])
+                ->whereIn('payment_type', self::ANNUAL_PAYMENT_TYPES)
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $selectedPayments = $paymentIds->map(fn ($id) => $vendorPayments->get($id));
+            if ($selectedPayments->contains(fn ($payment) => ! $payment
+                || $payment->payment_date->year !== (int) $validated['year'])) {
+                abort(404);
+            }
+
+            $updatesById = collect($validated['payments'])->keyBy('id');
+            foreach ($validated['payments'] as $paymentData) {
+                $payment = $vendorPayments->get((int) $paymentData['id']);
+                $targetYear = Carbon::parse($paymentData['payment_date'])->year;
+                if ($targetYear === $payment->payment_date->year) {
+                    continue;
+                }
+
+                $duplicateExists = $vendorPayments->contains(function ($candidate) use (
+                    $payment,
+                    $paymentData,
+                    $targetYear,
+                    $updatesById
+                ) {
+                    if ($candidate->id === $payment->id
+                        || $candidate->payment_type !== $payment->payment_type
+                        || $candidate->payment_date->year !== $targetYear) {
+                        return false;
+                    }
+
+                    $candidateUpdate = $updatesById->get($candidate->id);
+                    return ! $candidateUpdate
+                        || Carbon::parse($candidateUpdate['payment_date'])->year === $targetYear;
+                });
+                if ($duplicateExists) {
+                    throw ValidationException::withMessages([
+                        'payments' => 'A vendor can have only one paid record for each fee type per year.',
+                    ]);
+                }
+            }
+
+            return collect($validated['payments'])->map(function ($paymentData) use ($vendorPayments) {
+                $payment = $vendorPayments->get((int) $paymentData['id']);
+                $payment->update([
+                    'or_number' => $paymentData['or_number'],
+                    'amount' => $paymentData['amount'],
+                    'payment_date' => $paymentData['payment_date'],
+                ]);
+
+                return $payment->refresh();
+            });
+        });
+
+        return response()->json([
+            'message' => 'Vendor payments updated successfully.',
+            'payments' => $updatedPayments->map(fn ($payment) => [
+                'id' => $payment->id,
+                'payment_type' => $payment->payment_type,
+                'or_number' => $payment->or_number,
+                'amount' => $payment->amount,
+                'payment_date' => $payment->payment_date->toDateString(),
+            ])->values(),
+        ]);
+    }
+
+    public function destroyAnnualVendorPayments(Request $request, int $vendorId, int $year)
+    {
+        $this->ensureStaffAccess($request);
+        $request->merge([
+            'vendor_id' => $vendorId,
+            'year' => $year,
+        ]);
+        $validated = $request->validate([
+            'vendor_id' => ['required', 'integer', 'min:1'],
+            'year' => ['required', 'integer', 'min:1900', 'max:'.now()->year],
+            'payment_ids' => ['required', 'array', 'min:1', 'max:4'],
+            'payment_ids.*' => ['required', 'integer', 'distinct'],
+        ]);
+
+        $deletedCount = DB::transaction(function () use ($validated) {
+            $payments = VendorOtherPayment::query()
+                ->paid()
+                ->where('vendor_id', $validated['vendor_id'])
+                ->whereYear('payment_date', $validated['year'])
+                ->whereIn('payment_type', self::ANNUAL_PAYMENT_TYPES)
+                ->whereIn('id', $validated['payment_ids'])
+                ->lockForUpdate()
+                ->get();
+
+            if ($payments->count() !== count($validated['payment_ids'])) {
+                abort(404);
+            }
+
+            foreach ($payments as $payment) {
+                $payment->delete();
+            }
+
+            return $payments->count();
+        });
+
+        return response()->json([
+            'message' => 'Vendor payments deleted successfully.',
+            'deleted_count' => $deletedCount,
+        ]);
+    }
+
+    private function isAnnualVendorPayment(VendorOtherPayment $payment): bool
+    {
+        return $payment->vendor_id !== null
+            && in_array($payment->payment_type, self::ANNUAL_PAYMENT_TYPES, true)
+            && $payment->status === 'paid';
+    }
+
     private function isPayerReportPayment(VendorOtherPayment $payment): bool
     {
         $paymentTypes = array_merge(

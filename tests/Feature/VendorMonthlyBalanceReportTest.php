@@ -242,4 +242,63 @@ class VendorMonthlyBalanceReportTest extends TestCase
             ->assertJsonPath('vendors.0.nov', 0)
             ->assertJsonPath('vendors.0.dec', 310);
     }
+
+    public function test_mobile_vendor_balance_returns_unpaid_daily_dates_through_today(): void
+    {
+        $collector = new User;
+        $collector->role = 'collector';
+        Sanctum::actingAs($collector);
+        Carbon::setTestNow('2026-03-05 10:00:00');
+
+        $vendorId = DB::table('vendor_details')->insertGetId([
+            'first_name' => 'Test',
+            'middle_name' => '',
+            'last_name' => 'Vendor',
+            'status' => 'active',
+            'created_at' => '2026-03-01 00:00:00',
+            'updated_at' => '2026-03-01 00:00:00',
+        ]);
+        $sectionId = DB::table('section')->insertGetId([
+            'name' => 'Test Section',
+            'rate_type' => 'per_sqm',
+            'created_at' => '2026-03-01 00:00:00',
+            'updated_at' => '2026-03-01 00:00:00',
+        ]);
+        $stallId = DB::table('stall')->insertGetId([
+            'section_id' => $sectionId,
+            'stall_number' => '1',
+            'daily_rate' => 10,
+            'is_monthly' => false,
+            'status' => 'occupied',
+            'created_at' => '2026-03-01 00:00:00',
+            'updated_at' => '2026-03-01 00:00:00',
+        ]);
+        $rentalId = DB::table('rented')->insertGetId([
+            'vendor_id' => $vendorId,
+            'stall_id' => $stallId,
+            'daily_rent' => 10,
+            'status' => 'occupied',
+            'created_at' => '2026-03-01 00:00:00',
+            'updated_at' => '2026-03-01 00:00:00',
+        ]);
+        DB::table('payments')->insert([
+            'vendor_id' => $vendorId,
+            'rented_id' => $rentalId,
+            'payment_type' => 'daily',
+            'amount' => 20,
+            'payment_date' => '2026-03-02',
+            'status' => 'collected',
+            'created_at' => '2026-03-02 00:00:00',
+            'updated_at' => '2026-03-02 00:00:00',
+        ]);
+
+        $this->getJson("/api/mobile/vendor-balances/{$vendorId}?year=2026")
+            ->assertOk()
+            ->assertJsonCount(2, 'vendor.monthly_balances.2.paid_days')
+            ->assertJsonPath('vendor.monthly_balances.2.paid_days.0.date', '2026-03-01')
+            ->assertJsonPath('vendor.monthly_balances.2.paid_days.1.date', '2026-03-02')
+            ->assertJsonCount(3, 'vendor.monthly_balances.2.unpaid_days')
+            ->assertJsonPath('vendor.monthly_balances.2.unpaid_days.0.date', '2026-03-03')
+            ->assertJsonPath('vendor.monthly_balances.2.unpaid_days.2.date', '2026-03-05');
+    }
 }

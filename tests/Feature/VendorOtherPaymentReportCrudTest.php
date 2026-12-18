@@ -212,9 +212,147 @@ class VendorOtherPaymentReportCrudTest extends TestCase
         $this->assertDatabaseHas('vendor_other_payments', ['id' => $payment->id]);
     }
 
+    public function test_staff_can_update_an_annual_vendor_payment(): void
+    {
+        $payment = $this->createAnnualPayment();
+        $newDate = now()->subDays(1)->toDateString();
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->putJson("/api/vendor-other-payments/staff/vendor-payments/{$payment->id}", [
+                'or_number' => 'OR-202',
+                'amount' => 1350,
+                'payment_date' => $newDate,
+            ])
+            ->assertOk()
+            ->assertJsonPath('payment.or_number', 'OR-202')
+            ->assertJsonPath('payment.amount', '1350.00')
+            ->assertJsonPath('payment.payment_date', $newDate);
+
+        $this->assertDatabaseHas('vendor_other_payments', [
+            'id' => $payment->id,
+            'or_number' => 'OR-202',
+            'amount' => 1350,
+        ]);
+        $this->assertSame($newDate, $payment->fresh()->payment_date->toDateString());
+    }
+
+    public function test_update_rejects_duplicate_annual_payments_for_the_same_vendor_and_year(): void
+    {
+        $payment = $this->createAnnualPayment(['payment_date' => now()->subYear()->toDateString()]);
+        $this->createAnnualPayment(['payment_date' => now()->toDateString()]);
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->putJson("/api/vendor-other-payments/staff/vendor-payments/{$payment->id}", [
+                'or_number' => 'OR-203',
+                'amount' => 1300,
+                'payment_date' => now()->toDateString(),
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('payment_date');
+
+        $this->assertSame('OR-100', $payment->fresh()->or_number);
+    }
+
+    public function test_staff_can_delete_an_annual_vendor_payment(): void
+    {
+        $payment = $this->createAnnualPayment();
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->deleteJson("/api/vendor-other-payments/staff/vendor-payments/{$payment->id}")
+            ->assertOk()
+            ->assertJsonPath('message', 'Payment deleted successfully.');
+
+        $this->assertDatabaseMissing('vendor_other_payments', ['id' => $payment->id]);
+    }
+
+    public function test_staff_can_update_multiple_annual_vendor_payments_together(): void
+    {
+        $certification = $this->createAnnualPayment();
+        $dst = $this->createAnnualPayment(['payment_type' => 'dst', 'or_number' => 'OR-101']);
+        $newDate = now()->subDays(1)->toDateString();
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->putJson("/api/vendor-other-payments/staff/vendor-payments/vendors/42/".now()->year, [
+                'payments' => [
+                    [
+                        'id' => $certification->id,
+                        'or_number' => 'OR-202',
+                        'amount' => 1350,
+                        'payment_date' => $newDate,
+                    ],
+                    [
+                        'id' => $dst->id,
+                        'or_number' => 'OR-203',
+                        'amount' => 40,
+                        'payment_date' => $newDate,
+                    ],
+                ],
+            ])
+            ->assertOk()
+            ->assertJsonPath('payments.0.or_number', 'OR-202')
+            ->assertJsonPath('payments.1.or_number', 'OR-203');
+
+        $this->assertDatabaseHas('vendor_other_payments', [
+            'id' => $certification->id,
+            'or_number' => 'OR-202',
+            'amount' => 1350,
+        ]);
+        $this->assertDatabaseHas('vendor_other_payments', [
+            'id' => $dst->id,
+            'or_number' => 'OR-203',
+            'amount' => 40,
+        ]);
+    }
+
+    public function test_staff_can_delete_selected_annual_vendor_payments_together(): void
+    {
+        $certification = $this->createAnnualPayment();
+        $dst = $this->createAnnualPayment(['payment_type' => 'dst']);
+        $olderPayment = $this->createAnnualPayment([
+            'payment_type' => 'stall_rights',
+            'payment_date' => now()->subYear()->toDateString(),
+        ]);
+        $otherVendorPayment = $this->createAnnualPayment([
+            'vendor_id' => 43,
+            'payment_type' => 'dst',
+        ]);
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->deleteJson("/api/vendor-other-payments/staff/vendor-payments/vendors/42/".now()->year, [
+                'payment_ids' => [$certification->id, $dst->id],
+            ])
+            ->assertOk()
+            ->assertJsonPath('deleted_count', 2);
+
+        $this->assertDatabaseMissing('vendor_other_payments', ['id' => $certification->id]);
+        $this->assertDatabaseMissing('vendor_other_payments', ['id' => $dst->id]);
+        $this->assertDatabaseHas('vendor_other_payments', ['id' => $olderPayment->id]);
+        $this->assertDatabaseHas('vendor_other_payments', ['id' => $otherVendorPayment->id]);
+    }
+
+    public function test_annual_vendor_payment_routes_do_not_modify_walk_in_payments(): void
+    {
+        $payment = $this->createPayment();
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->deleteJson("/api/vendor-other-payments/staff/vendor-payments/{$payment->id}")
+            ->assertNotFound();
+
+        $this->actingAs($this->makeStaff(), 'sanctum')
+            ->putJson("/api/vendor-other-payments/staff/vendor-payments/{$payment->id}", [
+                'or_number' => 'OR-204',
+                'amount' => 900,
+                'payment_date' => now()->toDateString(),
+            ])
+            ->assertNotFound();
+
+        $this->assertDatabaseHas('vendor_other_payments', ['id' => $payment->id]);
+    }
+
     public function test_non_staff_users_cannot_use_staff_payment_crud_routes(): void
     {
         $payment = $this->createPayment();
+        $annualPayment = $this->createAnnualPayment();
         $admin = new User([
             'username' => 'admin-user',
             'email' => 'admin@example.com',
@@ -239,7 +377,18 @@ class VendorOtherPaymentReportCrudTest extends TestCase
             ])
             ->assertForbidden();
 
+        $this->actingAs($admin, 'sanctum')
+            ->deleteJson("/api/vendor-other-payments/staff/vendor-payments/{$annualPayment->id}")
+            ->assertForbidden();
+
+        $this->actingAs($admin, 'sanctum')
+            ->deleteJson("/api/vendor-other-payments/staff/vendor-payments/vendors/42/".now()->year, [
+                'payment_ids' => [$annualPayment->id],
+            ])
+            ->assertForbidden();
+
         $this->assertDatabaseHas('vendor_other_payments', ['id' => $payment->id]);
+        $this->assertDatabaseHas('vendor_other_payments', ['id' => $annualPayment->id]);
     }
 
     private function createPayment(array $attributes = []): VendorOtherPayment
@@ -250,6 +399,19 @@ class VendorOtherPaymentReportCrudTest extends TestCase
             'payment_type' => 'rental_fee',
             'or_number' => 'OR-100',
             'amount' => 800,
+            'payment_date' => now()->toDateString(),
+            'status' => 'paid',
+        ], $attributes));
+    }
+
+    private function createAnnualPayment(array $attributes = []): VendorOtherPayment
+    {
+        return VendorOtherPayment::create(array_merge([
+            'vendor_id' => 42,
+            'payer_type' => 'Vendor',
+            'payment_type' => 'certification',
+            'or_number' => 'OR-100',
+            'amount' => 1000,
             'payment_date' => now()->toDateString(),
             'status' => 'paid',
         ], $attributes));
