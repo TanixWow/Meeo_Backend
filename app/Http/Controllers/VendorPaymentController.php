@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\AdminActivity;
 use App\Models\Payments;
 use App\Models\Rented;
 use App\Models\VendorDetails;
@@ -123,12 +124,7 @@ class VendorPaymentController extends Controller
                 }
 
                 // ✅ Check if paid today
-                $paidToday = $rental->payments
-                    ->whereBetween('payment_date', [
-                        $today->copy()->startOfDay(),
-                        $today->copy()->endOfDay(),
-                    ])
-                    ->isNotEmpty();
+                $paidToday = $this->hasPaymentAppliedToday($rental->payments, $today);
 
                 // ✅ Remaining balance calculation
                 $isUnoccupied = $rental->status === 'unoccupied';
@@ -158,9 +154,6 @@ class VendorPaymentController extends Controller
                 ];
             });
 
-            // ✅ Calculate monthly balances for all rentals
-            // Rental balances already include the historical rate calculation. Aggregate them
-            // directly instead of recalculating every rental day a second time.
             $vendorMonthlyBalances = $this->calculateVendorMonthlyBalancesFallback($mappedRentals, $currentYear);
 
             return [
@@ -180,6 +173,24 @@ class VendorPaymentController extends Controller
             'success' => true,
             'data' => $data,
         ]);
+    }
+
+    private function hasPaymentAppliedToday($payments, Carbon $today): bool
+    {
+        return $payments
+            ->whereBetween('payment_date', [
+                $today->copy()->startOfDay(),
+                $today->copy()->endOfDay(),
+            ])
+            ->contains(function ($payment) use ($today) {
+                $allocations = $payment->allocations;
+
+                return $allocations->isEmpty()
+                    || $allocations->contains(function ($allocation) use ($today) {
+                        return (int) $allocation->applied_year === $today->year
+                            && (int) $allocation->applied_month === $today->month;
+                    });
+            });
     }
 
     /**
@@ -395,14 +406,9 @@ class VendorPaymentController extends Controller
                 $electricityAmount = (float) ($entry['electricity_amount'] ?? 0);
 
                 $duplicatePayment = Payments::where('vendor_id', $vendorId)
-                    ->where(function ($query) use ($orNumber, $paymentDate, $amount, $electricityAmount) {
-                        $query->whereRaw('LOWER(TRIM(or_number)) = ?', [strtolower(trim($orNumber))])
-                            ->orWhere(function ($nestedQuery) use ($paymentDate, $amount, $electricityAmount) {
-                                $nestedQuery->whereDate('payment_date', $paymentDate)
-                                    ->where('amount', number_format($amount, 2, '.', ''))
-                                    ->where('electricity_amount', number_format($electricityAmount, 2, '.', ''));
-                            });
-                    })
+                    ->whereDate('payment_date', $paymentDate)
+                    ->where('amount', number_format($amount, 2, '.', ''))
+                    ->where('electricity_amount', number_format($electricityAmount, 2, '.', ''))
                     ->first();
 
                 if ($duplicatePayment) {
@@ -1104,7 +1110,7 @@ class VendorPaymentController extends Controller
         $daysInMonths = [31, $isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
         $paymentsByMonth = collect();
-        foreach ($rental->payments->where('status', 'collected') as $payment) {
+        foreach ($rental->payments->whereIn('status', ['paid', 'collected']) as $payment) {
             if ($payment->payment_type === 'unapplied') {
                 continue;
             }
@@ -1599,16 +1605,16 @@ class VendorPaymentController extends Controller
     /**
      * Calculate aggregate monthly balances for all vendor rentals (same as VendorAnalysisController)
      */
-    private function calculateVendorMonthlyBalances($mappedRentals, $year)
+    private function calculateVendorMonthlyBalances($mappedRentals, $year, $vendorId = null)
     {
-        // Get vendor ID from first rental
-        $vendorId = null;
-        foreach ($mappedRentals as $rental) {
-            if (isset($rental['rental_id'])) {
-                $rentalModel = \App\Models\Rented::find($rental['rental_id']);
-                if ($rentalModel) {
-                    $vendorId = $rentalModel->vendor_id;
-                    break;
+        if (! $vendorId) {
+            foreach ($mappedRentals as $rental) {
+                if (isset($rental['rental_id'])) {
+                    $rentalModel = \App\Models\Rented::find($rental['rental_id']);
+                    if ($rentalModel) {
+                        $vendorId = $rentalModel->vendor_id;
+                        break;
+                    }
                 }
             }
         }
@@ -1625,7 +1631,7 @@ class VendorPaymentController extends Controller
         $monthlyPayments = $this->getMonthlyPaymentsForVendor($vendorId, $year);
 
         // Get all rented stalls for this vendor (same as VendorAnalysisController)
-        $rentedStalls = \App\Models\Rented::with(['stall.section', 'payments'])
+        $rentedStalls = \App\Models\Rented::with(['stall.section'])
             ->where('vendor_id', $vendorId)
             ->where(function ($query) use ($year) {
                 $query->whereIn('status', ['active', 'occupied', 'advance', 'temp_closed', 'partial', 'fully paid'])
@@ -1649,88 +1655,17 @@ class VendorPaymentController extends Controller
         foreach ($months as $index => $month) {
             $payment = $monthlyPayments[$index] ?? 0;
 
-            // Calculate monthly rate using day-by-day approach (exact same as VendorAnalysisController)
-            $monthlyRateForMonth = 0;
+            // Use the same historical daily-rate calculation as Vendor Analysis.
             $targetMonth = $index + 1;
-
-            // Create an array to hold daily rates for each day of the month
-            $dailyRates = [];
-            for ($day = 1; $day <= $daysInMonths[$index]; $day++) {
-                $dailyRates[$day] = 0;
-            }
-
-            // Calculate the daily rate for each day based on active stalls
+            $monthlyRateForMonth = 0;
             foreach ($rentedStalls as $rental) {
-                $section = $rental->stall->section;
-                $stall = $rental->stall;
-
-                // Check if this rental was active during the target month
-                $rentalStart = $rental->created_at->copy()->startOfDay();
-                $monthStart = \Carbon\Carbon::createFromDate($year, $targetMonth, 1)->startOfDay();
-                $monthEnd = \Carbon\Carbon::createFromDate($year, $targetMonth, $daysInMonths[$index])->endOfDay();
-
-                // Check if rental became unoccupied during this month or before
-                $rentalEnd = null;
-                if ($rental->status === 'unoccupied' && $rental->updated_at) {
-                    $rentalEnd = $rental->updated_at->copy()->endOfDay();
-                }
-
-                // Skip if rental wasn't active during this month at all
-                if ($rentalStart->greaterThan($monthEnd) ||
-                    ($rentalEnd && $rentalEnd->lessThan($monthStart))) {
-                    continue;
-                }
-
-                // Use the same rate calculation logic as VendorAnalysisController
-                $dailyRateToUse = 0;
-
-                // Get historical rates (simplified for this context)
-                $hasStallDailyRate = ! is_null($stall->daily_rate) && $stall->daily_rate > 0;
-                $hasStallMonthlyRate = ! is_null($stall->monthly_rate) && $stall->monthly_rate > 0;
-
-                // Check if stall is monthly
-                $isMonthlyStall = $stall->is_monthly;
-
-                if ($isMonthlyStall && $hasStallMonthlyRate) {
-                    // For monthly stalls, use monthly rate directly
-                    $dailyRateToUse = $stall->monthly_rate / $daysInMonths[$index];
-                } elseif ($hasStallDailyRate && $hasStallMonthlyRate) {
-                    if ($stall->is_monthly) {
-                        $dailyRateToUse = $stall->monthly_rate / $daysInMonths[$index];
-                    } elseif ($stall->stall_number == 16 && strtolower($section->name) === 'meat & fish') {
-                        $dailyRateToUse = $stall->monthly_rate / $daysInMonths[$index];
-                    } else {
-                        $dailyRateToUse = $hasStallDailyRate ? $stall->daily_rate : $rental->daily_rent;
-                    }
-                } elseif ($section->rate_type === 'fixed') {
-                    $dailyRateToUse = floatval($section->monthly_rate ?? 0) / $daysInMonths[$index];
-                } else {
-                    $dailyRateToUse = $hasStallDailyRate ? $stall->daily_rate : $rental->daily_rent;
-                }
-
-                // Add this stall's daily rate to each day it was active
-                for ($day = 1; $day <= $daysInMonths[$index]; $day++) {
-                    $currentDay = \Carbon\Carbon::createFromDate($year, $targetMonth, $day)->startOfDay();
-
-                    // Check if this stall is active on this specific day
-                    $isStallActiveOnDay = true;
-
-                    if ($rentalStart->greaterThan($currentDay)) {
-                        $isStallActiveOnDay = false;
-                    }
-
-                    if ($rentalEnd && $rentalEnd->lessThan($currentDay)) {
-                        $isStallActiveOnDay = false;
-                    }
-
-                    if ($isStallActiveOnDay) {
-                        $dailyRates[$day] += $dailyRateToUse;
-                    }
-                }
+                $monthlyRateForMonth += $this->calculateMonthlyRateForRentalInMonthOptimized(
+                    $rental,
+                    $year,
+                    $targetMonth,
+                    $daysInMonths[$index]
+                );
             }
-
-            // Sum up all daily rates to get the monthly rate
-            $monthlyRateForMonth = array_sum($dailyRates);
 
             // Calculate deposit (exact same as VendorAnalysisController)
             $deposit = $payment > $monthlyRateForMonth ? $payment - $monthlyRateForMonth : 0;
@@ -1837,12 +1772,10 @@ class VendorPaymentController extends Controller
             }
         }
 
-        // Calculate deposit correctly at vendor level for each month
+        // Keep each stall's deposit separate; section totals are sums of their stalls.
         foreach ($months as $month) {
             $totalPayment = $monthlyTotals[$month]['payment'];
             $totalMonthlyRate = $monthlyTotals[$month]['monthly_rate'];
-
-            // Keep each stall's deposit separate; section totals are sums of their stalls.
             $deposit = $monthlyTotals[$month]['deposit'];
             $balance = $monthlyTotals[$month]['balance'];
 
@@ -1912,16 +1845,24 @@ class VendorPaymentController extends Controller
             }
 
             $balancesByRental = [];
-            $totalBalanceCents = 0;
             foreach ($rentals as $rental) {
                 $monthlyBalances = $this->calculateMonthlyBalancesForRentalOptimized($rental, $appliedYear);
                 foreach ($selectedMonths as $monthIndex) {
-                    $balanceCents = (int) round(
+                    $balancesByRental[$rental->id][$monthIndex] = (int) round(
                         max(0, (float) ($monthlyBalances[$monthIndex]['balance'] ?? 0)) * 100
                     );
-                    $balancesByRental[$rental->id][$monthIndex] = $balanceCents;
-                    $totalBalanceCents += $balanceCents;
                 }
+            }
+
+            $vendorMonthlyBalances = $this->calculateVendorMonthlyBalances([], $appliedYear, $vendor->id);
+            $balancesByMonth = [];
+            $totalBalanceCents = 0;
+            foreach ($selectedMonths as $monthIndex) {
+                $balanceCents = (int) round(
+                    max(0, (float) ($vendorMonthlyBalances[$monthIndex]['balance'] ?? 0)) * 100
+                );
+                $balancesByMonth[$monthIndex] = $balanceCents;
+                $totalBalanceCents += $balanceCents;
             }
 
             if ($totalBalanceCents <= 0) {
@@ -1942,18 +1883,32 @@ class VendorPaymentController extends Controller
             $remainingCents = $amountCents;
             $allocationsByRental = [];
             foreach ($selectedMonths as $monthIndex) {
+                if ($remainingCents <= 0) {
+                    break;
+                }
+
+                $amountForMonthCents = min($remainingCents, $balancesByMonth[$monthIndex] ?? 0);
+                $remainingForMonthCents = $amountForMonthCents;
                 foreach ($rentals as $rental) {
-                    if ($remainingCents <= 0) {
-                        break 2;
+                    if ($remainingForMonthCents <= 0) {
+                        break;
                     }
 
                     $balanceCents = $balancesByRental[$rental->id][$monthIndex] ?? 0;
-                    $allocatedCents = min($remainingCents, $balanceCents);
+                    $allocatedCents = min($remainingForMonthCents, $balanceCents);
                     if ($allocatedCents > 0) {
                         $allocationsByRental[$rental->id][$monthIndex] = $allocatedCents;
-                        $remainingCents -= $allocatedCents;
+                        $remainingForMonthCents -= $allocatedCents;
                     }
                 }
+
+                if ($remainingForMonthCents > 0) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'rental_ids' => 'The selected stalls cannot cover the Vendor Analysis balance for the selected month(s).',
+                    ]);
+                }
+
+                $remainingCents -= $amountForMonthCents;
             }
 
             if ($remainingCents > 0) {
@@ -2021,28 +1976,55 @@ class VendorPaymentController extends Controller
     /**
      * Consume deposit for payment processing
      */
+    public function depositConsumptionReport(Request $request)
+    {
+        abort_unless(
+            in_array($request->user()?->role, ['admin', 'staff', 'collector', 'incharge_collector', 'main_collector'], true),
+            403,
+            'Administrator or staff access is required.'
+        );
+
+        $validated = $request->validate([
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        $report = AdminActivity::query()
+            ->where('module', 'vendor_deposit')
+            ->where('action', 'consume_deposit')
+            ->with('admin:id,username,email,role')
+            ->orderByDesc('created_at')
+            ->paginate($validated['per_page'] ?? 25);
+
+        return response()->json($report);
+    }
+
     public function consumeDeposit(Request $request, $vendorId)
     {
         $vendor = VendorDetails::findOrFail($vendorId);
 
         $request->validate([
-            'rental_ids' => 'required|array',
-            'rental_ids.*' => 'exists:rented,id',
+            'rental_ids' => 'required|array|min:1',
+            'rental_ids.*' => 'required|integer|distinct|exists:rented,id',
             'amounts' => 'required|array',
-            'amounts.*' => 'required|numeric|min:0.01',
+            'amounts.*' => 'required|numeric|min:0',
             'payment_types' => 'required|array',
             'payment_types.*' => 'required|in:partial,fully paid,advance,daily',
             'electricity_amounts' => 'nullable|array',
             'electricity_amounts.*' => 'nullable|numeric|min:0|max:99999999.99',
             'advance_days' => 'nullable|array',
             'advance_days.*' => 'nullable|integer|min:0',
-            'or_number' => 'required|string|max:50',
-            'payment_date' => 'required|date',
-            'payment_id' => 'nullable|required_without:deposit_month|integer|exists:payments,id',
-            'source_rental_ids' => 'required_without:payment_id|array|min:1',
-            'source_rental_ids.*' => 'integer|distinct|exists:rented,id',
-            'deposit_month' => 'required_without:payment_id|integer|min:0|max:11',
+            'or_number' => 'nullable|string|max:50',
+            'payment_date' => 'nullable|date|before_or_equal:today',
+            'payment_id' => 'nullable|required_without_all:deposit_month,source_months|integer|exists:payments,id',
+            'source_rental_ids' => 'nullable|required_without_all:payment_id,source_months|array|min:1',
+            'source_rental_ids.*' => 'required|integer|distinct|exists:rented,id',
+            'deposit_month' => 'required_without_all:payment_id,source_months|integer|min:0|max:11',
             'deposit_year' => 'required_with:deposit_month|integer|min:2000|max:2100',
+            'source_months' => 'required_without_all:payment_id,deposit_month|array|min:1',
+            'source_months.*.deposit_month' => 'required|integer|min:0|max:11',
+            'source_months.*.deposit_year' => 'required|integer|min:2000|max:2100',
+            'source_months.*.source_rental_ids' => 'nullable|array',
+            'source_months.*.source_rental_ids.*' => 'required|integer|exists:rented,id',
             'consume_deposit' => 'required|boolean',
             'custom_amount' => 'nullable|numeric|min:0',
         ]);
@@ -2053,9 +2035,10 @@ class VendorPaymentController extends Controller
             $amounts = $request->input('amounts');
             $electricityAmounts = array_values($request->input('electricity_amounts') ?? []);
             $paymentTypes = $request->input('payment_types');
-            $advanceDays = $request->input('advance_days', []);
-            $orNumber = $request->input('or_number');
-            $paymentDate = Carbon::parse($request->input('payment_date'));
+            $orNumber = $request->input('or_number') ?: null;
+            $paymentDate = $request->filled('payment_date')
+                ? Carbon::parse($request->input('payment_date'))
+                : now();
             $customAmount = $request->input('custom_amount');
             $now = now();
             $results = [];
@@ -2069,11 +2052,8 @@ class VendorPaymentController extends Controller
                 ], 422);
             }
 
-            if ($request->filled('deposit_month')) {
-                $paymentMonth = (int) $request->input('deposit_month') + 1;
-                $paymentYear = (int) $request->input('deposit_year');
-                $depositPayment = null;
-            } else {
+            $depositPayment = null;
+            if ($request->filled('payment_id')) {
                 $depositPayment = Payments::findOrFail($request->input('payment_id'));
 
                 if ($depositPayment->vendor_id !== $vendor->id) {
@@ -2082,87 +2062,158 @@ class VendorPaymentController extends Controller
                         'message' => 'Deposit payment does not belong to this vendor.',
                     ], 403);
                 }
+            }
 
-                $paymentMonth = Carbon::parse($depositPayment->payment_date)->month;
-                $paymentYear = Carbon::parse($depositPayment->payment_date)->year;
+            if ($request->filled('source_months')) {
+                $sourceMonthSelections = array_map(function ($sourceMonth) {
+                    return [
+                        'deposit_month' => (int) $sourceMonth['deposit_month'],
+                        'deposit_year' => (int) $sourceMonth['deposit_year'],
+                        'source_rental_ids' => array_values(array_unique(array_map(
+                            'intval',
+                            $sourceMonth['source_rental_ids'] ?? []
+                        ))),
+                    ];
+                }, $request->input('source_months'));
+            } else {
+                $sourceRentalIds = array_values(array_unique(array_map(
+                    'intval',
+                    $request->input('source_rental_ids', [])
+                )));
+                if ($sourceRentalIds === [] && $depositPayment?->rented_id) {
+                    $sourceRentalIds = [(int) $depositPayment->rented_id];
+                }
+
+                $sourceMonthSelections = [[
+                    'deposit_month' => $request->filled('deposit_month')
+                        ? (int) $request->input('deposit_month')
+                        : Carbon::parse($depositPayment->payment_date)->month - 1,
+                    'deposit_year' => $request->filled('deposit_month')
+                        ? (int) $request->input('deposit_year')
+                        : Carbon::parse($depositPayment->payment_date)->year,
+                    'source_rental_ids' => $sourceRentalIds,
+                ]];
             }
-            $sourceRentalIds = array_values(array_unique(array_map(
-                'intval',
-                $request->input('source_rental_ids', [])
-            )));
-            if ($sourceRentalIds === [] && $depositPayment?->rented_id) {
-                $sourceRentalIds = [(int) $depositPayment->rented_id];
+
+            $sourcePeriodKeys = array_map(
+                fn ($sourceMonth) => $sourceMonth['deposit_year'].'-'.$sourceMonth['deposit_month'],
+                $sourceMonthSelections
+            );
+            if (count(array_unique($sourcePeriodKeys)) !== count($sourcePeriodKeys)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'source_months' => 'Each deposit month can only be selected once.',
+                ]);
             }
+            usort($sourceMonthSelections, function ($left, $right) {
+                return [$left['deposit_year'], $left['deposit_month']]
+                    <=> [$right['deposit_year'], $right['deposit_month']];
+            });
 
             // Get all rentals for this vendor
-            $yearStart = Carbon::create($paymentYear, 1, 1)->startOfDay();
-            $yearEnd = Carbon::create($paymentYear, 12, 31)->endOfDay();
+            $sourceYears = array_column($sourceMonthSelections, 'deposit_year');
+            $balanceYears = array_unique(array_merge($sourceYears, [$paymentDate->year]));
+            $yearStart = Carbon::create(min($balanceYears), 1, 1)->startOfDay();
+            $yearEnd = Carbon::create(max($balanceYears), 12, 31)->endOfDay();
             $vendorRentals = $vendor->rented()
                 ->with([
-                    'stall',
+                    'stall.section',
                     'payments' => function ($paymentQuery) use ($yearStart, $yearEnd) {
-                        $paymentQuery->select('id', 'rented_id', 'payment_date', 'status', 'amount')
-                            ->whereBetween('payment_date', [$yearStart, $yearEnd]);
+                        $paymentQuery->select('id', 'rented_id', 'payment_date', 'status', 'amount', 'payment_type')
+                            ->where(function ($query) use ($yearStart, $yearEnd) {
+                                $query->whereBetween('payment_date', [$yearStart, $yearEnd])
+                                    ->orWhereHas('allocations', function ($allocationQuery) use ($yearStart, $yearEnd) {
+                                        $allocationQuery->whereBetween('applied_year', [
+                                            $yearStart->year,
+                                            $yearEnd->year,
+                                        ]);
+                                    });
+                            })
+                            ->with('allocations');
                     },
                 ])
                 ->get();
             $vendorRentalsById = $vendorRentals->keyBy('id');
-
-            $depositByRentalCents = $vendorRentals
-                ->filter(function ($rental) {
-                    return $rental->status !== 'unoccupied'
-                        && $rental->stall
-                        && $rental->stall->status !== 'vacant';
-                })
-                ->mapWithKeys(function ($rental) use ($paymentYear, $paymentMonth) {
-                    $balances = $this->calculateMonthlyBalancesForRentalOptimized($rental, $paymentYear);
-
-                    return [
-                        $rental->id => (int) round((float) ($balances[$paymentMonth - 1]['deposit'] ?? 0) * 100),
-                    ];
-                });
-            $selectedSourceBalances = $depositByRentalCents->only($sourceRentalIds);
-            if ($selectedSourceBalances->count() !== count($sourceRentalIds)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'A selected deposit source does not belong to this vendor or is not active.',
-                ], 422);
-            }
-            $availableDepositCents = $selectedSourceBalances->sum();
-
-            if ($availableDepositCents <= 0) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'The selected stalls have no available deposit for this month.',
-                ], 400);
-            }
-            if ($selectedSourceBalances->contains(fn ($balanceCents) => $balanceCents <= 0)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Every selected deposit source must have an available deposit.',
-                ], 422);
+            $vendorMonthlyBalancesByYear = [];
+            foreach ($balanceYears as $sourceYear) {
+                $vendorMonthlyBalancesByYear[$sourceYear] = $this->calculateVendorMonthlyBalances(
+                    [],
+                    $sourceYear,
+                    $vendor->id
+                );
             }
 
-            $totalAmountCents = array_sum(array_map(
+            $depositBalancesByPeriod = [];
+            $availableDepositCents = 0;
+            foreach ($sourceMonthSelections as $sourceMonth) {
+                $monthIndex = $sourceMonth['deposit_month'];
+                $monthYear = $sourceMonth['deposit_year'];
+                if ($sourceMonth['source_rental_ids'] !== []) {
+                    $selectedSourceBalances = collect();
+                    foreach ($sourceMonth['source_rental_ids'] as $sourceRentalId) {
+                        $sourceRental = $vendorRentalsById->get($sourceRentalId);
+                        if (! $sourceRental || $sourceRental->vendor_id !== $vendor->id) {
+                            return response()->json([
+                                'success' => false,
+                                'message' => 'A selected deposit source does not belong to this vendor.',
+                            ], 422);
+                        }
+
+                        $balances = $this->calculateMonthlyBalancesForRentalOptimized($sourceRental, $monthYear);
+                        $depositCents = (int) round((float) ($balances[$monthIndex]['deposit'] ?? 0) * 100);
+                        if ($depositCents <= 0) {
+                            return response()->json([
+                                'success' => false,
+                                'message' => 'Every selected source stall must have an available deposit for its month.',
+                            ], 422);
+                        }
+                        $selectedSourceBalances->put($sourceRentalId, $depositCents);
+                    }
+                    $monthAvailableCents = $selectedSourceBalances->sum();
+                } else {
+                    $monthAvailableCents = (int) round(
+                        (float) ($vendorMonthlyBalancesByYear[$monthYear][$monthIndex]['deposit'] ?? 0) * 100
+                    );
+                    if ($monthAvailableCents <= 0) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'The selected month has no available vendor deposit.',
+                        ], 422);
+                    }
+                }
+
+                $periodKey = $monthYear.'-'.$monthIndex;
+                $depositBalancesByPeriod[$periodKey] = [
+                    'selection' => $sourceMonth,
+                    'available_cents' => $monthAvailableCents,
+                ];
+                $availableDepositCents += $monthAvailableCents;
+            }
+
+            $requestedAmountCents = array_sum(array_map(
                 fn ($amount) => (int) round((float) $amount * 100),
                 $amounts
             ));
-            $totalAmountNeeded = $totalAmountCents / 100;
+            if ($requestedAmountCents <= 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'The deposit amount must be greater than zero.',
+                ], 422);
+            }
             $customAmountCents = $customAmount === null
-                ? $totalAmountCents
+                ? $requestedAmountCents
                 : (int) round((float) $customAmount * 100);
 
-            if ($customAmountCents !== $totalAmountCents) {
+            if ($customAmountCents !== $requestedAmountCents) {
                 return response()->json([
                     'success' => false,
                     'message' => 'The payment allocations must add up to the deposit amount being consumed.',
                 ], 422);
             }
 
-            if ($totalAmountCents > $availableDepositCents) {
+            if ($requestedAmountCents > $availableDepositCents) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Insufficient deposit in the selected stalls. Available: ₱'.number_format($availableDepositCents / 100, 2).', Needed: ₱'.number_format($totalAmountNeeded, 2),
+                    'message' => 'Insufficient deposit in the selected stalls. Available: ₱'.number_format($availableDepositCents / 100, 2).', Needed: ₱'.number_format($requestedAmountCents / 100, 2),
                 ], 400);
             }
 
@@ -2195,137 +2246,229 @@ class VendorPaymentController extends Controller
                 }
             }
 
-            // Process payments using deposit
-            $createdPaymentIds = [];
-            foreach ($rentalIds as $index => $rentalId) {
-                $amount = $amounts[$index];
-                $paymentType = $paymentTypes[$index];
-                $electricityAmount = $electricityAmounts[$index] ?? 0;
-                $frontendAdvanceDays = isset($advanceDays[$index]) ? $advanceDays[$index] : null;
-
-                $rental = $vendorRentalsById->get($rentalId);
-
-                if (! $rental) {
-                    abort(404);
+            $applicationYear = $paymentDate->year;
+            $lastApplicableMonthIndex = $paymentDate->month - 2;
+            $balancesByRental = [];
+            $eligibleBalanceCents = 0;
+            foreach ($rentalIds as $rentalId) {
+                $monthlyBalances = $this->calculateMonthlyBalancesForRentalOptimized(
+                    $vendorRentalsById->get($rentalId),
+                    $applicationYear
+                );
+                for ($monthIndex = 0; $monthIndex <= $lastApplicableMonthIndex; $monthIndex++) {
+                    $balanceCents = (int) round(
+                        max(0, (float) ($monthlyBalances[$monthIndex]['balance'] ?? 0)) * 100
+                    );
+                    $balancesByRental[$rentalId][$monthIndex] = $balanceCents;
+                    $eligibleBalanceCents += $balanceCents;
                 }
+            }
 
-                if ($rental->vendor_id !== $vendor->id) {
-                    $results[] = [
-                        'rental_id' => $rentalId,
-                        'success' => false,
-                        'message' => 'This rental does not belong to the specified vendor.',
-                    ];
+            if ($eligibleBalanceCents <= 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'The selected stalls have no outstanding balance before the payment month.',
+                ], 422);
+            }
 
-                    continue;
-                }
+            $totalAmountCents = min($requestedAmountCents, $eligibleBalanceCents);
+            $totalAmountNeeded = $totalAmountCents / 100;
+            $allocationsByRental = [];
+            $remainingToApplyCents = $totalAmountCents;
+            for ($monthIndex = 0; $monthIndex <= $lastApplicableMonthIndex; $monthIndex++) {
+                foreach ($rentalIds as $rentalId) {
+                    if ($remainingToApplyCents <= 0) {
+                        break 2;
+                    }
 
-                // Check if stall has active advance payment
-                if ($rental->status === 'advance' && $rental->next_due_date) {
-                    $nextDueDate = Carbon::parse($rental->next_due_date);
-
-                    if ($nextDueDate->gt($now)) {
-                        $results[] = [
-                            'rental_id' => $rentalId,
-                            'success' => false,
-                            'message' => "This stall has an active advance payment and cannot be paid until {$nextDueDate->toDateString()}. Next due date: {$nextDueDate->toDateString()}.",
-                        ];
-
-                        continue;
+                    $balanceCents = $balancesByRental[$rentalId][$monthIndex] ?? 0;
+                    $allocatedCents = min($remainingToApplyCents, $balanceCents);
+                    if ($allocatedCents > 0) {
+                        $allocationsByRental[$rentalId][$monthIndex] = $allocatedCents;
+                        $remainingToApplyCents -= $allocatedCents;
                     }
                 }
+            }
 
-                // Process payment using deposit - create a special payment record
+            if ($remainingToApplyCents > 0) {
+                throw new \RuntimeException('Unable to allocate the deposit to the selected stalls’ outstanding balances.');
+            }
+
+            $createdPaymentIds = [];
+            $appliedTo = [];
+            $appliedMonthReport = [];
+            foreach ($allocationsByRental as $rentalId => $monthAllocations) {
+                $rental = $vendorRentalsById->get($rentalId);
+                $rentalAmountCents = array_sum($monthAllocations);
                 $payment = Payments::create([
                     'rented_id' => $rental->id,
                     'vendor_id' => $rental->vendor_id,
-                    'payment_type' => $paymentType,
-                    'amount' => $amount,
-                    'electricity_amount' => $electricityAmount,
+                    'payment_type' => 'partial',
+                    'amount' => number_format($rentalAmountCents / 100, 2, '.', ''),
+                    'electricity_amount' => 0,
                     'or_number' => $orNumber,
                     'payment_date' => $paymentDate,
-                    'missed_days' => 0, // Deposit consumption doesn't cover missed days
-                    'advance_days' => 0, // Deposit consumption doesn't create advance days
+                    'missed_days' => 0,
+                    'advance_days' => 0,
                     'status' => 'collected',
                 ]);
                 $createdPaymentIds[] = $payment->id;
 
-                // Update rental status based on payment type
-                if ($paymentType === 'daily') {
-                    $rental->last_payment_date = $paymentDate;
-                    $rental->next_due_date = $paymentDate->copy()->addDay()->toDateString();
-                    $rental->status = 'occupied';
-                } elseif ($paymentType === 'fully paid') {
-                    $rental->last_payment_date = $paymentDate;
-                    $rental->next_due_date = $paymentDate->copy()->addDay()->toDateString();
-                    $rental->status = 'fully paid';
-                    $rental->missed_days = 0;
-                    $rental->remaining_balance = 0;
+                $allocatedMonths = [];
+                foreach ($monthAllocations as $monthIndex => $allocatedCents) {
+                    $payment->allocations()->create([
+                        'applied_year' => $applicationYear,
+                        'applied_month' => $monthIndex + 1,
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ]);
+                    $allocatedMonths[] = [
+                        'month' => Carbon::create($applicationYear, $monthIndex + 1, 1)->format('F'),
+                        'year' => $applicationYear,
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ];
+                    $appliedMonthReport[] = [
+                        'rental_id' => $rental->id,
+                        'stall_number' => $rental->stall?->stall_number,
+                        'section_name' => $rental->stall?->section?->name,
+                        'month' => Carbon::create($applicationYear, $monthIndex + 1, 1)->format('F'),
+                        'year' => $applicationYear,
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ];
                 }
 
-                $rental->save();
-
+                $appliedTo[] = [
+                    'rental_id' => $rental->id,
+                    'stall_number' => $rental->stall?->stall_number,
+                    'section_name' => $rental->stall?->section?->name,
+                    'amount' => number_format($rentalAmountCents / 100, 2, '.', ''),
+                    'months' => $allocatedMonths,
+                ];
                 $results[] = [
                     'rental_id' => $rentalId,
                     'success' => true,
-                    'message' => 'Payment processed successfully using deposit.',
+                    'message' => 'Deposit applied to outstanding rent month(s).',
                     'payment' => $payment,
                     'or_number' => $orNumber,
                 ];
             }
 
-            // Deduct only from the selected source stalls, capped by each stall's deposit.
             $remainingToDeductCents = $totalAmountCents;
             $sourceDeductions = [];
-            foreach ($sourceRentalIds as $sourceRentalId) {
+            $consumptionItems = [];
+            foreach ($depositBalancesByPeriod as $periodBalance) {
                 if ($remainingToDeductCents <= 0) {
                     break;
                 }
 
-                $deductCents = min(
-                    (int) $depositByRentalCents->get($sourceRentalId, 0),
+                $selection = $periodBalance['selection'];
+                $monthRemainingCents = min(
+                    $periodBalance['available_cents'],
                     $remainingToDeductCents
                 );
-                if ($deductCents <= 0) {
-                    continue;
-                }
+                $amountForMonthCents = $monthRemainingCents;
+                $monthDeductions = [];
 
-                $actualDeducted = $this->deductDepositFromPayments(
+                $deductionResult = $this->deductDepositFromPayments(
                     $vendor,
-                    $paymentMonth,
-                    $paymentYear,
-                    $deductCents / 100,
+                    $selection['deposit_month'] + 1,
+                    $selection['deposit_year'],
+                    $monthRemainingCents,
                     $createdPaymentIds,
-                    [$sourceRentalId]
+                    $selection['source_rental_ids']
                 );
-                $actualDeductedCents = (int) round($actualDeducted * 100);
-                if ($actualDeductedCents !== $deductCents) {
-                    throw new \RuntimeException('Unable to deduct the full deposit from the selected stall.');
+                if ($deductionResult['amount_cents'] !== $monthRemainingCents) {
+                    throw new \RuntimeException('Unable to deduct the full deposit from the selected month.');
                 }
 
-                $sourceDeductions[] = [
-                    'rental_id' => $sourceRentalId,
-                    'amount' => $deductCents / 100,
+                foreach ($deductionResult['deductions'] as $sourceDeduction) {
+                    $deduction = [
+                        'deposit_month' => $selection['deposit_month'],
+                        'deposit_year' => $selection['deposit_year'],
+                        'rental_id' => $sourceDeduction['rental_id'],
+                        'amount' => $sourceDeduction['amount_cents'] / 100,
+                    ];
+                    $sourceDeductions[] = $deduction;
+                    $monthDeductions[] = $deduction;
+                }
+
+                $consumptionItems[] = [
+                    'deposit_month' => $selection['deposit_month'],
+                    'deposit_year' => $selection['deposit_year'],
+                    'amount' => $amountForMonthCents / 100,
+                    'source_deductions' => $monthDeductions,
                 ];
-                $remainingToDeductCents -= $deductCents;
+                $remainingToDeductCents -= $amountForMonthCents;
             }
 
             if ($remainingToDeductCents > 0) {
                 throw new \RuntimeException('Unable to deduct the full deposit from the selected stalls.');
             }
 
-            // Recalculate monthly balances after deposit consumption
-            $this->recalculateMonthlyBalances($vendor, $paymentMonth, $paymentYear);
+            $affectedPeriods = [];
+            foreach ($consumptionItems as $item) {
+                $affectedPeriods[$item['deposit_year'].'-'.$item['deposit_month']] = [
+                    'month' => $item['deposit_month'] + 1,
+                    'year' => $item['deposit_year'],
+                ];
+            }
+            foreach ($allocationsByRental as $monthAllocations) {
+                foreach (array_keys($monthAllocations) as $monthIndex) {
+                    $affectedPeriods[$applicationYear.'-'.$monthIndex] = [
+                        'month' => $monthIndex + 1,
+                        'year' => $applicationYear,
+                    ];
+                }
+            }
+            foreach ($affectedPeriods as $period) {
+                $this->recalculateMonthlyBalances($vendor, $period['month'], $period['year']);
+            }
 
-            // Calculate remaining deposit for response
             $remainingDeposit = ($availableDepositCents - $totalAmountCents) / 100;
+            $sourceMonthReport = array_map(function ($item) use ($vendorRentalsById) {
+                $sourceDetails = array_map(function ($deduction) use ($vendorRentalsById) {
+                    $rental = $vendorRentalsById->get($deduction['rental_id']);
+
+                    return [
+                        'rental_id' => $deduction['rental_id'],
+                        'stall_number' => $rental?->stall?->stall_number,
+                        'section_name' => $rental?->stall?->section?->name,
+                        'amount' => number_format($deduction['amount'], 2, '.', ''),
+                    ];
+                }, $item['source_deductions']);
+
+                return [
+                    'month' => Carbon::create($item['deposit_year'], $item['deposit_month'] + 1, 1)->format('F'),
+                    'year' => $item['deposit_year'],
+                    'amount' => number_format($item['amount'], 2, '.', ''),
+                    'sources' => $sourceDetails,
+                ];
+            }, $consumptionItems);
+            $activity = AdminActivity::log(
+                $request->user()->id,
+                'consume_deposit',
+                'vendor_deposit',
+                'Consumed deposit for '.$vendor->first_name.' '.$vendor->last_name,
+                null,
+                [
+                    'vendor_id' => $vendor->id,
+                    'vendor_name' => $vendor->first_name.' '.$vendor->last_name,
+                    'total_amount' => number_format($totalAmountNeeded, 2, '.', ''),
+                    'source_months' => $sourceMonthReport,
+                    'applied_to' => $appliedTo,
+                    'applied_months' => $appliedMonthReport,
+                    'payment_date' => $paymentDate->toDateString(),
+                ]
+            );
 
             return response()->json([
                 'success' => true,
                 'message' => 'Deposit consumed successfully.',
+                'consumption_record_id' => $activity->id,
                 'results' => $results,
                 'total_amount_consumed' => $totalAmountNeeded,
                 'remaining_deposit' => $remainingDeposit,
                 'source_deductions' => $sourceDeductions,
+                'applied_months' => $appliedMonthReport,
             ]);
         });
     }
@@ -2333,56 +2476,82 @@ class VendorPaymentController extends Controller
     /**
      * Deduct deposit amount from payments, starting with highest amounts first
      */
-    private function deductDepositFromPayments($vendor, $paymentMonth, $paymentYear, $amountToDeduct, $excludedPaymentIds = [], $sourceRentalIds = [])
+    private function deductDepositFromPayments($vendor, $paymentMonth, $paymentYear, $amountToDeductCents, $excludedPaymentIds = [], $sourceRentalIds = [])
     {
-
-        // Get all payments for this vendor in the specified month, sorted by amount (highest first)
         $monthStart = Carbon::create($paymentYear, $paymentMonth, 1)->startOfDay();
         $monthEnd = $monthStart->copy()->endOfMonth()->endOfDay();
 
-        $allPayments = Payments::where('vendor_id', $vendor->id)
-            ->where('status', 'collected')
+        $paymentQuery = Payments::where('vendor_id', $vendor->id)
+            ->whereIn('status', ['paid', 'collected'])
+            ->where('payment_type', '!=', 'unapplied')
             ->whereHas('rented', function ($query) use ($vendor) {
-                $query->where('vendor_id', $vendor->id)
-                    ->where('status', '!=', 'unoccupied')
-                    ->whereHas('stall', function ($stallQuery) {
-                        $stallQuery->where('status', '!=', 'vacant');
-                    });
+                $query->where('vendor_id', $vendor->id);
             })
-            ->whereBetween('payment_date', [$monthStart, $monthEnd])
             ->whereNotIn('id', $excludedPaymentIds)
-            ->whereIn('rented_id', $sourceRentalIds)
+            ->where(function ($query) use ($paymentMonth, $paymentYear, $monthStart, $monthEnd) {
+                $query->whereHas('allocations', function ($allocationQuery) use ($paymentMonth, $paymentYear) {
+                    $allocationQuery->where('applied_year', $paymentYear)
+                        ->where('applied_month', $paymentMonth);
+                })->orWhere(function ($unallocatedQuery) use ($monthStart, $monthEnd) {
+                    $unallocatedQuery->whereDoesntHave('allocations')
+                        ->whereBetween('payment_date', [$monthStart, $monthEnd]);
+                });
+            });
+
+        if ($sourceRentalIds !== []) {
+            $paymentQuery->whereIn('rented_id', $sourceRentalIds);
+        }
+
+        $allPayments = $paymentQuery
+            ->with(['allocations' => function ($allocationQuery) use ($paymentMonth, $paymentYear) {
+                $allocationQuery->where('applied_year', $paymentYear)
+                    ->where('applied_month', $paymentMonth);
+            }])
             ->orderByDesc('amount')
+            ->lockForUpdate()
             ->get();
 
-        $remainingToDeduct = $amountToDeduct;
-        $actualDeducted = 0;
+        $remainingToDeductCents = $amountToDeductCents;
+        $actualDeductedCents = 0;
+        $deductions = [];
 
-        foreach ($allPayments as $index => $payment) {
-            if ($remainingToDeduct <= 0) {
+        foreach ($allPayments as $payment) {
+            if ($remainingToDeductCents <= 0) {
                 break;
             }
 
-            // Calculate how much to deduct from this payment
-            $deductFromThisPayment = min($payment->amount, $remainingToDeduct);
+            $allocation = $payment->allocations->first();
+            $availableCents = (int) round(
+                (float) ($allocation ? $allocation->amount : $payment->amount) * 100
+            );
+            if ($availableCents <= 0) {
+                continue;
+            }
+            $deductCents = min($availableCents, $remainingToDeductCents);
+            $newAmountCents = $availableCents - $deductCents;
 
-            // Update the payment amount
-            $newAmount = $payment->amount - $deductFromThisPayment;
-
-            if ($newAmount <= 0.01) { // Use small threshold to handle floating point precision
-                // Delete the payment if amount is essentially zero
+            if ($allocation) {
+                $allocation->amount = $newAmountCents / 100;
+                $allocation->save();
+            } elseif ($newAmountCents === 0) {
                 $payment->delete();
             } else {
-                // Update the payment with new amount
-                $payment->amount = $newAmount;
+                $payment->amount = $newAmountCents / 100;
                 $payment->save();
             }
 
-            $remainingToDeduct -= $deductFromThisPayment;
-            $actualDeducted += $deductFromThisPayment;
+            $remainingToDeductCents -= $deductCents;
+            $actualDeductedCents += $deductCents;
+            $deductions[] = [
+                'rental_id' => (int) $payment->rented_id,
+                'amount_cents' => $deductCents,
+            ];
         }
 
-        return $actualDeducted; // Return actual amount deducted
+        return [
+            'amount_cents' => $actualDeductedCents,
+            'deductions' => $deductions,
+        ];
     }
 
     /**
@@ -2392,7 +2561,7 @@ class VendorPaymentController extends Controller
     {
 
         // Get all rentals for this vendor
-        $vendorRentals = $vendor->rented()->with(['stall', 'payments'])->get();
+        $vendorRentals = $vendor->rented()->with(['stall', 'payments.allocations'])->get();
 
         foreach ($vendorRentals as $rental) {
 
@@ -2406,15 +2575,10 @@ class VendorPaymentController extends Controller
                 $balance = &$monthlyBalances[$monthIndex];
 
                 // Recalculate total payments for this month
-                $monthPayments = $rental->payments
-                    ->where('status', 'collected')
-                    ->filter(function ($payment) use ($paymentMonth, $paymentYear) {
-                        $paymentDate = Carbon::parse($payment->payment_date);
-
-                        return $paymentDate->month == $paymentMonth && $paymentDate->year == $paymentYear;
-                    });
-
-                $totalMonthPayments = $monthPayments->sum('amount');
+                $monthPayments = $rental->payments->whereIn('status', ['paid', 'collected']);
+                $totalMonthPayments = $monthPayments->sum(fn ($payment) => (
+                    $this->getAmountAppliedToMonth($payment, $paymentYear, $paymentMonth)
+                ));
 
                 // Calculate monthly rate
                 $isMonthlyStall = $rental->stall && $rental->stall->is_monthly;

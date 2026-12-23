@@ -24,6 +24,7 @@ class PaymentManagementController extends Controller
                     'vendor_id' => $payment->vendor_id,
                     'payment_type' => $payment->payment_type,
                     'amount' => $payment->amount,
+                    'electricity_amount' => $payment->electricity_amount,
                     'payment_date' => $payment->payment_date,
                     'missed_days' => $payment->missed_days,
                     'advance_days' => $payment->advance_days,
@@ -54,73 +55,66 @@ class PaymentManagementController extends Controller
      */
     public function update(Request $request, $id)
     {
-        try {
-            $payment = Payments::findOrFail($id);
-            
-            $validated = $request->validate([
-                'or_number' => 'nullable|string|max:255',
-                'payment_type' => 'nullable|in:daily,monthly,advance,penalty',
-                'amount' => 'nullable|numeric|min:0',
-                'payment_date' => 'nullable|date',
-                'missed_days' => 'nullable|integer|min:0',
-                'advance_days' => 'nullable|integer|min:0',
-                'status' => 'nullable|in:paid,pending,overdue,partial',
-            ]);
+        $payment = Payments::findOrFail($id);
 
-            // Only update fields that are provided
-            $updateData = [];
-            foreach ($validated as $key => $value) {
-                if ($value !== null) {
-                    $updateData[$key] = $value;
-                }
+        $validated = $request->validate([
+            'or_number' => 'nullable|string|max:255',
+            'payment_type' => 'nullable|in:daily,monthly,advance,penalty',
+            'amount' => 'nullable|numeric|min:0|max:99999999.99',
+            'electricity_amount' => 'nullable|numeric|min:0|max:99999999.99',
+            'payment_date' => 'nullable|date',
+            'missed_days' => 'nullable|integer|min:0',
+            'advance_days' => 'nullable|integer|min:0',
+            'status' => 'nullable|in:paid,pending,overdue,partial',
+        ]);
+
+        $updateData = [];
+        foreach ($validated as $key => $value) {
+            if ($value !== null) {
+                $updateData[$key] = $value;
             }
-
-            if (empty($updateData)) {
-                return response()->json([
-                    'message' => 'No valid fields to update',
-                ], 400);
-            }
-
-            $payment->update($updateData);
-
-            // Return updated payment with relationships
-            $updatedPayment = Payments::with(['vendor', 'rented.stall'])
-                ->find($id);
-
-            return response()->json([
-                'message' => 'Payment updated successfully',
-                'payment' => [
-                    'id' => $updatedPayment->id,
-                    'or_number' => $updatedPayment->or_number,
-                    'vendor_id' => $updatedPayment->vendor_id,
-                    'payment_type' => $updatedPayment->payment_type,
-                    'amount' => $updatedPayment->amount,
-                    'payment_date' => $updatedPayment->payment_date,
-                    'missed_days' => $updatedPayment->missed_days,
-                    'advance_days' => $updatedPayment->advance_days,
-                    'status' => $updatedPayment->status,
-                    'vendor' => $updatedPayment->vendor ? [
-                        'id' => $updatedPayment->vendor->id,
-                        'first_name' => $updatedPayment->vendor->first_name,
-                        'last_name' => $updatedPayment->vendor->last_name,
-                        'contact_number' => $updatedPayment->vendor->contact_number,
-                    ] : null,
-                    'rented' => $updatedPayment->rented ? [
-                        'id' => $updatedPayment->rented->id,
-                        'stall' => $updatedPayment->rented->stall ? [
-                            'stall_number' => $updatedPayment->rented->stall->stall_number,
-                        ] : null,
-                    ] : null,
-                    'created_at' => $updatedPayment->created_at,
-                    'updated_at' => $updatedPayment->updated_at,
-                ]
-            ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => 'Failed to update payment',
-                'error' => $e->getMessage()
-            ], 500);
         }
+
+        if (empty($updateData)) {
+            return response()->json([
+                'message' => 'No valid fields to update',
+            ], 400);
+        }
+
+        $payment->update($updateData);
+
+        $updatedPayment = Payments::with(['vendor', 'rented.stall'])
+            ->findOrFail($id);
+
+        return response()->json([
+            'message' => 'Payment updated successfully',
+            'payment' => [
+                'id' => $updatedPayment->id,
+                'or_number' => $updatedPayment->or_number,
+                'vendor_id' => $updatedPayment->vendor_id,
+                'payment_type' => $updatedPayment->payment_type,
+                'amount' => $updatedPayment->amount,
+                'electricity_amount' => $updatedPayment->electricity_amount,
+                'payment_date' => $updatedPayment->payment_date,
+                'missed_days' => $updatedPayment->missed_days,
+                'advance_days' => $updatedPayment->advance_days,
+                'status' => $updatedPayment->status,
+                'vendor' => $updatedPayment->vendor ? [
+                    'id' => $updatedPayment->vendor->id,
+                    'first_name' => $updatedPayment->vendor->first_name,
+                    'last_name' => $updatedPayment->vendor->last_name,
+                    'contact_number' => $updatedPayment->vendor->contact_number,
+                ] : null,
+                'rented' => $updatedPayment->rented ? [
+                    'id' => $updatedPayment->rented->id,
+                    'stall' => $updatedPayment->rented->stall ? [
+                        'stall_number' => $updatedPayment->rented->stall->stall_number,
+                    ] : null,
+                ] : null,
+                'created_at' => $updatedPayment->created_at,
+                'updated_at' => $updatedPayment->updated_at,
+            ],
+        ]);
     }
 
     /**
@@ -137,7 +131,7 @@ class PaymentManagementController extends Controller
 
         $paymentStats = Payments::query()
             ->select('vendor_id')
-            ->selectRaw('COUNT(*) as total_payments, COALESCE(SUM(amount), 0) as total_amount, MAX(payment_date) as last_payment')
+            ->selectRaw('COUNT(*) as total_payments, COALESCE(SUM(amount), 0) as total_amount, COALESCE(SUM(electricity_amount), 0) as total_electricity_amount, MAX(payment_date) as last_payment')
             ->whereIn('vendor_id', $vendors->pluck('id'))
             ->groupBy('vendor_id')
             ->get()
@@ -155,6 +149,7 @@ class PaymentManagementController extends Controller
                 'status' => $vendor->status,
                 'total_payments' => (int) ($stats->total_payments ?? 0),
                 'total_amount' => (float) ($stats->total_amount ?? 0),
+                'total_electricity_amount' => (float) ($stats->total_electricity_amount ?? 0),
                 'last_payment' => $stats->last_payment ?? null,
             ];
         })->values());
@@ -220,7 +215,7 @@ class PaymentManagementController extends Controller
     public function getVendorPayments($vendorId, Request $request)
     {
         $query = Payments::query()
-            ->select('id', 'rented_id', 'or_number', 'payment_type', 'amount', 'payment_date', 'missed_days', 'advance_days', 'status')
+            ->select('id', 'rented_id', 'or_number', 'payment_type', 'amount', 'electricity_amount', 'payment_date', 'missed_days', 'advance_days', 'status')
             ->with(['rented:id,stall_id', 'rented.stall:id,stall_number'])
             ->where('vendor_id', $vendorId)
             ->orderBy('payment_date', 'desc');
@@ -237,6 +232,7 @@ class PaymentManagementController extends Controller
                 'or_number' => $payment->or_number,
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
+                'electricity_amount' => $payment->electricity_amount,
                 'payment_date' => $payment->payment_date,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,

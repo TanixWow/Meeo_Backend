@@ -45,6 +45,7 @@ use App\Http\Controllers\VendorOtherPaymentController;
 use App\Http\Controllers\VendorPaymentCalendarController;
 use App\Http\Controllers\VendorPaymentController;
 use App\Http\Controllers\VendorQrCodeController;
+use App\Http\Controllers\SectionQrCodeController;
 use App\Http\Controllers\WharfPaymentController;
 use Illuminate\Support\Facades\Route;
 
@@ -64,6 +65,10 @@ Route::prefix('mobile')->group(function () {
         Route::get('/bootstrap', [MobileCollectorController::class, 'bootstrap']);
         Route::get('/vendors/search', [MobileCollectorController::class, 'search']);
         Route::get('/vendors/qr/{token}', [MobileCollectorController::class, 'scan']);
+        Route::get('/sections', [MobileCollectorController::class, 'sections']);
+        Route::get('/sections/{sectionId}/vendors', [MobileCollectorController::class, 'sectionVendors'])
+            ->whereNumber('sectionId');
+        Route::get('/sections/qr/{token}', [MobileCollectorController::class, 'scanSection']);
         Route::get('/vendor-balances', [MobileVendorBalancesController::class, 'index']);
         Route::get('/vendor-balances/{vendorId}', [MobileVendorBalancesController::class, 'show']);
         Route::post('/collections/quote', [MobileCollectorController::class, 'quote']);
@@ -248,6 +253,11 @@ Route::middleware('auth:sanctum')->prefix('vendor-qr-codes')->group(function () 
     Route::get('/scan/{token}', [VendorQrCodeController::class, 'scan']);
 });
 
+Route::middleware('auth:sanctum')->prefix('section-qr-codes')->group(function () {
+    Route::get('/', [SectionQrCodeController::class, 'index']);
+    Route::post('/{section}/generate', [SectionQrCodeController::class, 'generate']);
+});
+
 // 💰 Vendor Payment Management Routes
 Route::middleware('auth:sanctum')->prefix('vendor-payments')->group(function () {
     Route::get('/', [VendorPaymentController::class, 'index']);
@@ -258,6 +268,7 @@ Route::middleware('auth:sanctum')->prefix('vendor-payments')->group(function () 
     Route::get('/prior-year-balances/{vendorId}', [VendorPaymentController::class, 'getPriorYearBalances']);
     Route::post('/prior-year-payments/{vendorId}', [VendorPaymentController::class, 'storePriorYearPayment']);
     Route::post('/consume-deposit/{vendorId}', [VendorPaymentController::class, 'consumeDeposit']);
+    Route::get('/deposit-consumptions', [VendorPaymentController::class, 'depositConsumptionReport']);
     Route::get('/market-collection-report', [VendorPaymentController::class, 'getMarketCollectionReport']);
     
     // Test endpoint to verify backend update

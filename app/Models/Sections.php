@@ -32,6 +32,10 @@ public function stalls() {
     return $this->hasMany(Stalls::class, 'section_id'); // singular
 }
 
+public function qrCode()
+{
+    return $this->hasOne(SectionQrCode::class, 'section_id');
+}
 
     public function area()
 {

@@ -9,6 +9,8 @@ use App\Models\CollectionSession;
 use App\Models\CollectionTurnover;
 use App\Models\Payments;
 use App\Models\Rented;
+use App\Models\SectionQrCode;
+use App\Models\Sections;
 use App\Models\VendorDetails;
 use App\Models\VendorQrCode;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
@@ -132,6 +134,63 @@ class MobileCollectorController extends Controller
         abort_if($qrCode->vendor->rented->isEmpty(), 404, 'No active stalls found for this vendor.');
 
         return response()->json(['vendor' => $this->formatVendor($qrCode->vendor)]);
+    }
+
+    public function scanSection(string $token)
+    {
+        $qrCode = SectionQrCode::query()
+            ->where('qr_token', $token)
+            ->where('is_active', true)
+            ->with('section:id,name')
+            ->firstOrFail();
+
+        abort_unless($qrCode->section, 404, 'This section QR code is invalid.');
+
+        $vendors = $this->vendorsForSection($qrCode->section_id);
+
+        abort_if($vendors->isEmpty(), 404, 'No active vendors were found for this section.');
+
+        return response()->json([
+            'section' => [
+                'id' => $qrCode->section->id,
+                'name' => $qrCode->section->name,
+            ],
+            'vendors' => $vendors->map(fn (VendorDetails $vendor) => $this->formatVendor($vendor)),
+        ]);
+    }
+
+    public function sections()
+    {
+        $sections = Sections::query()
+            ->whereHas('stalls.rentals', fn ($rentals) => $rentals
+                ->whereIn('status', self::CURRENT_RENTAL_STATUSES)
+                ->whereHas('vendor', fn ($vendor) => $vendor->where('status', 'active')))
+            ->orderBy('name')
+            ->get(['id', 'name']);
+
+        return response()->json([
+            'sections' => $sections->map(fn (Sections $section) => [
+                'id' => $section->id,
+                'name' => $section->name,
+                'vendor_count' => $this->vendorsForSection($section->id)->count(),
+            ]),
+        ]);
+    }
+
+    public function sectionVendors(int $sectionId)
+    {
+        $section = Sections::query()->findOrFail($sectionId);
+        $vendors = $this->vendorsForSection($sectionId);
+
+        abort_if($vendors->isEmpty(), 404, 'No active vendors were found for this section.');
+
+        return response()->json([
+            'section' => [
+                'id' => $section->id,
+                'name' => $section->name,
+            ],
+            'vendors' => $vendors->map(fn (VendorDetails $vendor) => $this->formatVendor($vendor)),
+        ]);
     }
 
     public function quote(Request $request)
@@ -987,6 +1046,18 @@ class MobileCollectorController extends Controller
                     ->whereHas('stall')
                     ->with(['stall.section.area']),
             ]);
+    }
+
+    private function vendorsForSection(int $sectionId)
+    {
+        return $this->vendorQuery()
+            ->whereHas('rented', fn ($rentals) => $rentals
+                ->whereIn('status', self::CURRENT_RENTAL_STATUSES)
+                ->whereHas('stall', fn ($stall) => $stall
+                    ->where('section_id', $sectionId)))
+            ->orderBy('first_name')
+            ->orderBy('last_name')
+            ->get();
     }
 
     private function formatVendor(VendorDetails $vendor): array
